@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.optimize import NonlinearConstraint
-from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process import GaussianProcessRegressor, kernels
 from sklearn.gaussian_process.kernels import Matern
 
 from bayes_opt import acquisition
@@ -36,6 +36,73 @@ if TYPE_CHECKING:
     from bayes_opt.parameter import BoundsMapping, ParamsType
 
     Float = np.floating[Any]
+
+
+def _kernel_class(kernel: kernels.Kernel) -> type[kernels.Kernel]:
+    """Return the class of a GP kernel, looking through `wrap_kernel`."""
+    kernel_type = type(kernel)
+    if kernel_type.__qualname__ == "wrap_kernel.<locals>.WrappedKernel":
+        # wrap_kernel subclasses the kernel's own class
+        kernel_type = kernel_type.__mro__[1]
+    return kernel_type
+
+
+def _kernel_to_dict(kernel: kernels.Kernel) -> dict[str, Any]:
+    """Describe a GP kernel by its class name and constructor parameters for `save_state`.
+
+    Nested kernels, such as the terms of a sum or a product, are described the same way.
+    """
+    params = {}
+    for key, value in kernel.get_params(deep=False).items():
+        if isinstance(value, kernels.Kernel):
+            value = _kernel_to_dict(value)
+        elif isinstance(value, np.ndarray):
+            value = value.tolist()
+        params[key] = value
+    return {"class": _kernel_class(kernel).__name__, "params": params}
+
+
+def _is_saved_kernel(value: Any) -> bool:
+    """Return True if `value` is a kernel described by `_kernel_to_dict`."""
+    return isinstance(value, dict) and set(value) == {"class", "params"}
+
+
+def _kernel_from_dict(state: dict[str, Any], current_kernel: kernels.Kernel | None) -> kernels.Kernel:
+    """Rebuild a GP kernel saved by `_kernel_to_dict`.
+
+    The saved class can be any kernel from `sklearn.gaussian_process.kernels`, or a
+    kernel class used in `current_kernel`, the kernel the optimizer has before loading.
+    States saved before the kernel class was stored hold only the parameters of a
+    Matern kernel.
+    """
+    if not _is_saved_kernel(state):
+        return Matern(**state)
+    kernel_types = {
+        name: obj
+        for name, obj in vars(kernels).items()
+        if isinstance(obj, type) and issubclass(obj, kernels.Kernel)
+    }
+    nested = [current_kernel] if current_kernel is not None else []
+    while nested:
+        kernel = nested.pop()
+        kernel_types[_kernel_class(kernel).__name__] = _kernel_class(kernel)
+        nested.extend(v for v in kernel.get_params(deep=False).values() if isinstance(v, kernels.Kernel))
+
+    def build(kernel_state: dict[str, Any]) -> kernels.Kernel:
+        if kernel_state["class"] not in kernel_types:
+            msg = (
+                f"Cannot load the GP kernel {kernel_state['class']!r}: it is not a kernel from "
+                "sklearn.gaussian_process.kernels. Set the same kernel with set_gp_params "
+                "before calling load_state."
+            )
+            raise ValueError(msg)
+        params = {
+            key: build(value) if _is_saved_kernel(value) else value
+            for key, value in kernel_state["params"].items()
+        }
+        return kernel_types[kernel_state["class"]](**params)
+
+    return build(state)
 
 
 class BayesianOptimization:
@@ -436,7 +503,7 @@ class BayesianOptimization:
             "target": self._space.target.tolist(),
             "constraint_values": constraint_values,
             "gp_params": {
-                "kernel": self._gp.kernel.get_params(),
+                "kernel": _kernel_to_dict(self._gp.kernel),
                 "alpha": self._gp.alpha,
                 "normalize_y": self._gp.normalize_y,
                 "n_restarts_optimizer": self._gp.n_restarts_optimizer,
@@ -462,6 +529,9 @@ class BayesianOptimization:
         if self.is_constrained != (state["constraint_values"] is not None):
             msg = "Saved state and optimizer must both be constrained or both be unconstrained."
             raise ValueError(msg)
+
+        # Construct the GP kernel first, so that a kernel that cannot be loaded changes nothing
+        kernel = _kernel_from_dict(state["gp_params"]["kernel"], self._gp.kernel)
 
         params_array = np.asarray(state["params"], dtype=np.float64)
         target_array = np.asarray(state["target"], dtype=np.float64)
@@ -489,8 +559,6 @@ class BayesianOptimization:
             self._space.set_bounds(new_bounds)
             self._bounds_transformer.initialize(self._space)
 
-        # Construct the GP kernel
-        kernel = Matern(**state["gp_params"]["kernel"])
         # Re-construct the GP parameters
         gp_params = {k: v for k, v in state["gp_params"].items() if k != "kernel"}
         gp_params["kernel"] = kernel
@@ -534,8 +602,10 @@ class BayesianOptimization:
         Raises
         ------
         ValueError
-            If the parameter keys or their order differ, or if only one of
-            the saved and current optimizers is constrained.
+            If the parameter keys or their order differ, if only one of
+            the saved and current optimizers is constrained, or if the saved
+            GP kernel uses a class that is neither in sklearn.gaussian_process.kernels
+            nor in the optimizer's current kernel.
         """
         with Path(path).open("r") as file:
             state = json.load(file)

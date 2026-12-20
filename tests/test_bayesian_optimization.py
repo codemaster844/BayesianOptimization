@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import pickle
 import warnings
 from pathlib import Path
@@ -7,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from scipy.optimize import NonlinearConstraint
+from sklearn.gaussian_process.kernels import RBF, ConstantKernel, Matern, WhiteKernel
 
 from bayes_opt import BayesianOptimization, acquisition
 from bayes_opt.acquisition import AcquisitionFunction
@@ -487,6 +489,73 @@ def test_save_load_random_state(tmp_path):
     suggestion1 = optimizer.suggest()
     suggestion2 = new_optimizer.suggest()
     assert suggestion1 == suggestion2
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        RBF(length_scale=0.7),
+        ConstantKernel(2.0) * Matern(nu=1.5) + WhiteKernel(noise_level=1e-3),
+        Matern(length_scale=np.array([1.0, 2.0]), nu=0.5),
+    ],
+)
+def test_save_load_custom_kernel(tmp_path, kernel):
+    """A kernel set with set_gp_params is restored by load_state."""
+    optimizer = BayesianOptimization(f=target_func, pbounds=PBOUNDS, random_state=1, verbose=0)
+    optimizer.set_gp_params(kernel=kernel)
+    optimizer.maximize(init_points=2, n_iter=2)
+
+    state_path = tmp_path / "optimizer_state.json"
+    optimizer.save_state(state_path)
+
+    new_optimizer = BayesianOptimization(f=target_func, pbounds=PBOUNDS, random_state=1, verbose=0)
+    new_optimizer.load_state(state_path)
+
+    assert repr(new_optimizer._gp.kernel) == repr(optimizer._gp.kernel)
+    assert new_optimizer.suggest() == optimizer.suggest()
+
+
+def test_load_state_with_matern_kernel_params(tmp_path):
+    """A state that holds only Matern parameters, as saved by earlier versions, still loads."""
+    optimizer = BayesianOptimization(f=target_func, pbounds=PBOUNDS, random_state=1, verbose=0)
+    optimizer.maximize(init_points=2, n_iter=2)
+
+    state_path = tmp_path / "optimizer_state.json"
+    optimizer.save_state(state_path)
+    state = json.loads(state_path.read_text())
+    state["gp_params"]["kernel"] = {"length_scale": 1.0, "length_scale_bounds": [1e-05, 100000.0], "nu": 2.5}
+    state_path.write_text(json.dumps(state))
+
+    new_optimizer = BayesianOptimization(f=target_func, pbounds=PBOUNDS, random_state=1, verbose=0)
+    new_optimizer.load_state(state_path)
+
+    assert repr(new_optimizer._gp.kernel) == repr(optimizer._gp.kernel)
+    assert new_optimizer.suggest() == optimizer.suggest()
+
+
+class ScaledRBF(RBF):
+    """A kernel class that is not part of scikit-learn."""
+
+
+def test_save_load_kernel_outside_sklearn(tmp_path):
+    """A kernel class outside scikit-learn loads when the optimizer already uses it."""
+    optimizer = BayesianOptimization(f=target_func, pbounds=PBOUNDS, random_state=1, verbose=0)
+    optimizer.set_gp_params(kernel=ConstantKernel() * ScaledRBF(length_scale=0.5))
+    optimizer.maximize(init_points=2, n_iter=2)
+
+    state_path = tmp_path / "optimizer_state.json"
+    optimizer.save_state(state_path)
+
+    new_optimizer = BayesianOptimization(f=target_func, pbounds=PBOUNDS, random_state=1, verbose=0)
+    with pytest.raises(ValueError, match="ScaledRBF"):
+        new_optimizer.load_state(state_path)
+    assert len(new_optimizer.space) == 0
+
+    new_optimizer.set_gp_params(kernel=ConstantKernel() * ScaledRBF())
+    new_optimizer.load_state(state_path)
+    assert repr(new_optimizer._gp.kernel) == repr(optimizer._gp.kernel)
+    assert isinstance(new_optimizer._gp.kernel.k2, ScaledRBF)
+    assert new_optimizer.suggest() == optimizer.suggest()
 
 
 def test_save_load_unused_optimizer(tmp_path):
